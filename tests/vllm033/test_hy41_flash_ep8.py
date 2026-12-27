@@ -2,6 +2,9 @@
 """CPU checks for the opt-in Hy4.1 mixed-precision EP8 path."""
 
 from copy import deepcopy
+import json
+from pathlib import Path
+import runpy
 from types import SimpleNamespace as NS
 
 import pytest
@@ -110,3 +113,23 @@ def test_ep8_storage_is_exclusive():
         with pytest.raises(ValueError):
             ep8_options(cfg)
         del cfg.additional_config[key]
+
+
+@pytest.mark.parametrize(("profile", "acceptance"), [("256k", 4.4575), ("1m", 4.042)])
+def test_standalone_role_options(profile, acceptance):
+    make = runpy.run_path(
+        str(Path(__file__).resolve().parents[2] / "experiments/hy41_flash_ep8/serve.py")
+    )["make_command"]
+    cmd, env = make("model", "config", profile)
+    assert env["HY41_LL_LIVE_ROWS"] == "1" and env["VLLM_USE_AOT_COMPILE"] == "0"
+    assert cmd[cmd.index("--data-parallel-size") + 1] == "8"
+    assert json.loads(cmd[cmd.index("--speculative-config") + 1]) == dict(
+        method="dfly",
+        num_speculative_tokens=5,
+        rejection_sample_method="synthetic",
+        synthetic_acceptance_length=acceptance,
+    )
+    cmd, env = make("model", "config", profile, {"socket": "owner.sock", "run_id": "test"})
+    assert env["HY41_STANDALONE_P"] == "1"
+    assert "--speculative-config" not in cmd
+    assert cmd[cmd.index("--prefill-context-parallel-size") + 1] == "8"
