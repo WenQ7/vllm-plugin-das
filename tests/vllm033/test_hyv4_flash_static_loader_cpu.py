@@ -53,7 +53,7 @@ def loader_type():
                    and n.targets[0].id == "_EXPERT_WEIGHT")
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "HYV4FlashModel")
     cls.decorator_list = []
-    methods = {"__init__", "_record_part", "load_weights", "verify_loaded_parts"}
+    methods = {"__init__", "_record_part", "load_weights", "_load_flash_weights", "verify_loaded_parts"}
     cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in methods]
     env = dict(__package__="_flash_loader_test", HYV4ModelWithFactories=Backbone, re=re,
                default_weight_loader=None, _promote_fp8_scale=lambda n, p, v, *a, **kw: v)

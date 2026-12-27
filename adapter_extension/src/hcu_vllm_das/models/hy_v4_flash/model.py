@@ -30,7 +30,7 @@ from .runtime import is_hcu_platform
 
 _EXPERT_WEIGHT = re.compile(
     r"(.*\.experts)\.(?:(\d+)\.)?(gate_proj|up_proj|down_proj|gate_up_proj)"
-    r"(\.weight(?:_scale(?:_inv)?|_packed|_shape)?|_scale(?:_inv)?)?"
+    r"(\.weight(?:_scale(?:_inv)?|_packed|_shape)?|_scale(?:_inv)?|_packed)?"
 )
 
 
@@ -367,6 +367,15 @@ class HYV4FlashModel(HYV4ModelWithFactories):
         parts.add(part)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        import os
+        from contextlib import ExitStack
+
+        with ExitStack() as cleanup:
+            mixed = os.getenv("HCU_HY41_MIXED_CHANNEL") == "1"
+            host_maps = {} if mixed and os.getenv("HY41_CPU_EXPERT_MAP") == "1" else None
+            return self._load_flash_weights(weights, host_maps, cleanup, mixed)
+
+    def _load_flash_weights(self, weights, host_maps, cleanup, mixed):
         parameters = dict(self.named_parameters())
         loaded: set[str] = set()
         placements = getattr(self, "_flash_expert_rows", {})
@@ -408,6 +417,58 @@ class HYV4FlashModel(HYV4ModelWithFactories):
                     raise ValueError(f"Unknown Flash expert weight: {name}")
                 parameter = parameters[target]
                 placement = placements.get(prefix)
+                if host_maps is not None and prefix not in host_maps:
+                    if placement is not None or self.config.num_experts != 512:
+                        raise ValueError("CPU expert lookup requires fixed EP8 placement")
+                    manager = self.get_submodule(prefix + ".routed_experts").expert_map_manager
+                    device_map = manager.expert_map
+                    if device_map is None or device_map.numel() != 512:
+                        raise ValueError("missing 512-entry EP8 map")
+                    # Preserve the original device tensor and restore it even on error.
+                    host_map = device_map.detach().cpu()
+                    ids = (host_map >= 0).nonzero().flatten()
+                    if ids.numel() != 64 or host_map[ids].tolist() != list(range(64)):
+                        raise ValueError("unexpected EP8 local indexing")
+                    cleanup.callback(setattr, manager, "_expert_map", device_map)
+                    manager._expert_map = host_map
+                    host_maps[prefix] = ids.tolist()
+                if mixed and expert_id is None and suffix == "_packed":
+                    if value.dtype != torch.int32 or tuple(value.shape) != (
+                        512,
+                        1536 * len(shards),
+                        192,
+                    ):
+                        raise ValueError(f"Invalid expert packing {name} {value.shape}")
+                    if placement is not None:
+                        raise ValueError("expected default EP placement")
+                    routed = self.get_submodule(prefix + ".routed_experts")
+                    emap = routed.expert_map_manager.expert_map
+                    if emap is None:
+                        raise ValueError("missing EP map")
+                    local = (emap >= 0).nonzero().flatten()
+                    if local.numel() != 64 or not torch.equal(
+                        emap[local].long(), torch.arange(64, device=local.device)
+                    ):
+                        raise ValueError("expected 64 contiguous experts per EP rank")
+                    shape_name = f"{prefix}.routed_experts.{param_name}_shape"
+                    param = parameters[shape_name]
+                    if tuple(param.shape) != (64, 2):
+                        raise ValueError(str(param.shape))
+                    dims = torch.tensor([1536, 1536], dtype=torch.int64, device="cpu")
+                    for ix in local.tolist():
+                        for part in shards:
+                            ok = param.weight_loader(
+                                param,
+                                dims,
+                                shape_name,
+                                shard_id=part,
+                                expert_id=ix,
+                                return_success=True,
+                            )
+                            if not ok:
+                                raise ValueError((shape_name, part, ix))
+                            self._record_part(shape_name, (ix, part))
+                    loaded.add(shape_name)
                 if expert_id is None:
                     # Shape metadata is [experts, 2], unlike rank-3 payloads
                     # and channel scales. Preserve each expert's size pair.
@@ -420,7 +481,11 @@ class HYV4FlashModel(HYV4ModelWithFactories):
                         raise ValueError(
                             f"Invalid packed expert shape for {name}: {value.shape}"
                         )
-                    expert_ids = list(range(self.config.num_experts))
+                    expert_ids = (
+                        host_maps[prefix]
+                        if host_maps is not None
+                        else list(range(self.config.num_experts))
+                    )
                 else:
                     expert_ids = [int(expert_id)]
                 for index in expert_ids:
