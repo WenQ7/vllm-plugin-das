@@ -44,7 +44,34 @@ diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagrap
  from itertools import groupby, product
  from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
-@@ -895,7 +896,10 @@
+@@ -463,8 +464,25 @@
+                     # Prepare inputs and get forward function
+                     forward_fn = create_forward_fn(desc, warmup=True)
+
+-                    # Warmup
++                    # Keep the eight target ranks together outside graph recording.
++                    # Never run collectives on the rank-local DFly draft.
++                    import os
++                    sync_target = (
++                        os.getenv("HY41_DP8_WARMUP_SYNC") == "1"
++                        and type(self) is ModelCudaGraphManager
++                        and self.vllm_config.parallel_config.data_parallel_size == 8
++                    )
++                    if sync_target:
++                        from vllm.distributed.parallel_state import get_dp_group
++                        dp = get_dp_group()
++                        torch.cuda.synchronize()
++                        dp.barrier()
++                        if dp.rank_in_group == 0:
++                            logger.info("DP8 target warmup %s tokens=%d", mode.name, desc.num_tokens)
+                     forward_fn(CUDAGraphMode.NONE)
++                    if sync_target:
++                        torch.cuda.synchronize()
++                        dp.barrier()
+
+                     # Capture
+                     logger.debug(
+@@ -895,7 +913,10 @@
      # In summary: We always generate attention metadata for both FULL and PIECEWISE
      # CUDA graphs, setting for_capture=True for FULL graphs, and for_capture=False
      # for PIECEWISE graphs, to ensure correct execution and capture.
@@ -67,7 +94,21 @@ diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runne
          self.ubatch_runner = maybe_build_ubatch_runner(
              self.vllm_config,
              self.device,
-@@ -1460,6 +1461,9 @@
+@@ -1085,6 +1086,13 @@
+     @torch.inference_mode()
+     def capture_model(self, *, profile_only: bool = False) -> int:
+         assert self.cudagraph_manager is not None
++        # Graph recording bypasses prepare_inputs. These rows are all dummy
++        # (see input_buffers.is_padding in ModelCudaGraphManager.capture).
++        # The next execute/prepare fills the same storage with the live mask.
++        live_rows = getattr(self, "_hy4_native1536_graph_mask", None)
++        if live_rows is not None and live_rows.ndim == 2:
++            live_rows.zero_()
++            logger.info("DP8 capture uses zero live rows for padded graph inputs")
+         capture_encoder = (
+             self.model_state.supports_mm_inputs
+             and self.model_state.encoder_runner.has_cudagraph()
+@@ -1460,6 +1468,9 @@
          # Get query_start_loc.
          # num_reqs_padded is None for PIECEWISE graphs (no request padding needed)
          num_reqs_padded = batch_desc.num_reqs or num_reqs
@@ -77,7 +118,7 @@ diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runne
          query_start_loc_np = np.empty(self.max_num_reqs + 1, dtype=np.int32)
          query_start_loc_np[0] = 0
          np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
-@@ -1810,7 +1814,7 @@
+@@ -1810,7 +1821,7 @@
                  # alone would admit a short prefill.
                  max_query_len = None
              if self.pcp_manager is not None:
@@ -86,7 +127,7 @@ diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runne
                      batch_req_state.num_scheduled_tokens,
                      batch_req_state.is_prefilling_np,
                  )
-@@ -1964,7 +1968,12 @@
+@@ -1964,7 +1975,12 @@
                      [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
                      for groups in attn_groups
                  ]

@@ -5,7 +5,9 @@ from copy import deepcopy
 from types import SimpleNamespace as NS
 
 import pytest
+import torch
 
+from hcu_vllm_das.models.hy_v4_flash.deepep1536_phase import mask_graph_inputs
 from hcu_vllm_das.models.hy_v4_flash.engram_ep8 import ep8_options
 from hcu_vllm_das.models.hy_v4_flash.quantization import validate_flash_quant_config
 
@@ -59,6 +61,27 @@ def test_serialized_recipe_is_opt_in_and_immutable(monkeypatch):
     del cfg["config_groups"]["draft_fp8_block_dfly"]["dfly_lc_proj"]
     with pytest.raises(ValueError):
         validate_flash_quant_config(cfg)
+
+
+@pytest.mark.parametrize(
+    ("length", "live"), [(66, 52), (384, 276), (384, 384), (6, 0), (6, 1), (96, 72)]
+)
+def test_mask_excludes_padding_only(length, live):
+    mask = torch.ones(384, 1, dtype=torch.bool)
+    mask[live:] = False
+    x = torch.randn(length, 1536, dtype=torch.bfloat16)
+    weights = torch.rand(length, 16)
+    ids = torch.randint(0, 512, (length, 16))
+    x[live:] = float("nan")
+    weights[live:] = float("inf")
+    out = mask_graph_inputs(mask, x, weights, ids)
+    for src, dst in zip((x, weights, ids), out):
+        assert torch.equal(src[:live], dst[:live])
+        assert torch.isfinite(dst).all()
+    assert (out[2][live:] == -1).all()
+    if live:
+        x[0] = float("nan")
+        assert torch.isnan(mask_graph_inputs(mask, x, weights, ids)[0][0]).all()
 
 
 def test_ep8_storage_is_exclusive():

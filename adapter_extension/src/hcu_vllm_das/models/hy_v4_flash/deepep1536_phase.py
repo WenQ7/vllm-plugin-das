@@ -54,6 +54,22 @@ def mask_graph_inputs(active, x, weights, ids):
     """Replay reads one stable device scalar; no capture-time Python branch."""
     import torch
 
+    if active.ndim == 2:
+        # The graph may have more rows than this DP rank has scheduled.
+        # Exclude only padding. Preserve every value and validity check on live tokens.
+        if (
+            active.shape[1] != 1
+            or active.shape[0] < x.shape[0]
+            or active.dtype != torch.bool
+            or active.device != x.device
+        ):
+            raise RuntimeError("Invalid DP8 row mask")
+        live = active[: x.shape[0]]
+        return (
+            torch.where(live, x, 0),
+            torch.where(live, weights, 0),
+            torch.where(live, ids, -1),
+        )
     if (active.shape != () or active.dtype != torch.bool
             or active.device != x.device or weights.device != x.device or ids.device != x.device):
         raise RuntimeError('Native1536 LL Graph mask must share its input device')
@@ -94,7 +110,12 @@ def bind_runner(runner, native_class, *, graph=False, config=None):
                    if isinstance(getattr(module, 'quant_method', None), FlashDeepEP1536Method)]
         if not methods or any(hasattr(method, '_active_mask') for method in methods):
             raise RuntimeError('Native1536 LL Graph requires previously unbound target experts')
-        mask = torch.ones((), dtype=torch.bool, device=runner.device)
+        shape = (
+            (runner.input_buffers.input_ids.shape[0], 1)
+            if os.getenv("HY41_LL_LIVE_ROWS") == "1"
+            else ()
+        )
+        mask = torch.ones(shape, dtype=torch.bool, device=runner.device)
         for method in methods:
             method._active_mask = mask
         runner._hy4_native1536_graph_mask = mask
@@ -118,7 +139,13 @@ def bind_runner(runner, native_class, *, graph=False, config=None):
         batch = native_prepare(*args, **kwargs)
         set_active(batch.num_reqs)
         if mask is not None:
-            mask.fill_(batch.num_reqs > 0)
+            if mask.ndim == 2:
+                if not 0 <= batch.num_tokens <= batch.num_tokens_after_padding <= mask.shape[0]:
+                    raise RuntimeError("Invalid batch extent for DP8")
+                mask[: batch.num_tokens].fill_(True)
+                mask[batch.num_tokens :].fill_(False)
+            else:
+                mask.fill_(batch.num_reqs > 0)
         return batch
 
     runner.execute_model = MethodType(execute, runner)
