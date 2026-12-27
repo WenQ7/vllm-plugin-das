@@ -169,8 +169,58 @@ def validate_channel_w4a8_config(config: object) -> None:
         raise ValueError(error)
 
 
+def validate_hy41_mixed_config(config):
+    """Validate the three serialized groups and the two private DFly projections."""
+    import os
+
+    if os.environ.get("HCU_HY41_MIXED_CHANNEL") != "1":
+        raise ValueError("Mixed-channel Hy4.1 requires HCU_HY41_MIXED_CHANNEL=1")
+    error = "Expected the Hy4.1 per-channel INT4/FP8 checkpoint recipe"
+    _groups(config, error)
+    groups = config["config_groups"]
+    if (
+        config.get("quant_method") != "compressed-tensors"
+        or config.get("quantization_status") != "compressed"
+        or set(groups) != {"linear_fp8", "moe_int4", "draft_fp8_block_dfly"}
+    ):
+        raise ValueError(error)
+    draft = groups["draft_fp8_block_dfly"]
+    for group, bits, strategy in (
+        (groups["linear_fp8"], 8, "group"),
+        (groups["moe_int4"], 4, "token"),
+        (draft, 8, "tensor"),
+        (draft.get("dfly_private_lm_head"), 8, "group"),
+        (draft.get("dfly_lc_proj"), 4, "token"),
+    ):
+        if not isinstance(group, dict):
+            raise ValueError(error)
+        expected = "pack-quantized" if bits == 4 else "float-quantized"
+        weights = dict(
+            type="int" if bits == 4 else "float",
+            num_bits=bits,
+            strategy="channel",
+            symmetric=True,
+            dynamic=False,
+        )
+        activation = dict(
+            type="float", num_bits=8, strategy=strategy, symmetric=True, dynamic=True
+        )
+        if strategy == "group":
+            activation["group_size"] = 128
+        if (
+            group.get("format") != expected
+            or not _matches(group.get("weights"), weights)
+            or not _matches(group.get("input_activations"), activation)
+            or group.get("output_activations") is not None
+        ):
+            raise ValueError(error)
+
+
 def validate_flash_quant_config(config: object) -> str:
-    """Return ``fp8`` or ``channel_w4a8`` without mutating serialized input."""
+    """Validate the serialized recipe without mutating it."""
+    if isinstance(config, dict) and config.get("format") == "mixed-precision":
+        validate_hy41_mixed_config(config)
+        return "mixed_channel"
     if isinstance(config, dict) and config.get("format") == "pack-quantized":
         validate_channel_w4a8_config(config)
         return "channel_w4a8"
@@ -395,6 +445,24 @@ def prepare_flash_quant_config(config, quant_config, *, for_moe: bool = False):
         )
     from .deepep_ht_runtime import requested as ht_requested, make_quant_config as make_ht_config
 
+    if family == "mixed_channel":
+        from .mixed_channel import MixedCT
+        from copy import copy
+
+        if for_moe:
+            from .deepep1536_runtime import requested as ll_enabled, make_quant_config as make_ll
+            from .megamoe_runtime import requested as mega_enabled
+
+            validate_w4a8_execution(current)
+            if ht_requested(current.model_config) and mega_enabled(current):
+                return make_ht_config(quant_config, current)
+            if ll_enabled(current.model_config):
+                return make_ll(quant_config, current)
+            raise ValueError("Expected native MegaMoE (P) or DeepGEMM LL (D)")
+        if not isinstance(quant_config, MixedCT):
+            quant_config = copy(quant_config)
+            quant_config.__class__ = MixedCT
+        return quant_config
     if ht_requested(current.model_config) and family != 'channel_w4a8':
         raise ValueError('Flash HT requires serialized channel INT4/token INT8 weights')
     if family == "channel_w4a8":

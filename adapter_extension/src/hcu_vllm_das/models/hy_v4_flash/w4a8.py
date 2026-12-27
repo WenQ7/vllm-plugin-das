@@ -104,6 +104,23 @@ class HYV4FlashW4A8Config(CompressedTensorsConfig):
     def for_moe(cls, source):
         if not isinstance(source, CompressedTensorsConfig):
             raise TypeError("Flash W4A8 requires actual Core CompressedTensorsConfig")
+        if source.config.get("format") == "mixed-precision":
+            import os
+            from .quantization import validate_flash_quant_config
+
+            if (
+                os.environ.get("HY41_NATIVE_EXPERT_INT8") != "1"
+                or validate_flash_quant_config(source.config) != "mixed_channel"
+            ):
+                raise ValueError("Expected explicit INT8 expert activations on Hy4.1")
+            # Only the private expert config changes. Keep main, linear and draft configs intact.
+            cfg = deepcopy(source.config)
+            expert = cfg["config_groups"]["moe_int4"]
+            a = expert["input_activations"]
+            a["type"] = "int"
+            result = cls.from_config(cfg)
+            result.packed_modules_mapping = deepcopy(source.packed_modules_mapping)
+            return result
         validate_channel_w4a8_config(source.config)
         if (
             source.kv_cache_scheme is not None
@@ -135,6 +152,10 @@ class HYV4FlashW4A8Config(CompressedTensorsConfig):
 
     def get_quant_method(self, layer, prefix):
         if not isinstance(layer, RoutedExperts):
+            if self.config.get("format") == "mixed-precision":
+                from .mixed_channel import MixedCT
+
+                return MixedCT.get_quant_method(self, layer, prefix)
             return super().get_quant_method(layer, prefix)
         validate_flash_quant_parallelism(get_current_vllm_config())
         self._validate_expert_scheme(layer, prefix)
