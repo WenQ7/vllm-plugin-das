@@ -263,17 +263,24 @@ class HYV4FlashModel(HYV4ModelWithFactories):
         self.engram_hash = None
         self.engram_ep_slots = 0
         ep_head = None
-        if "hyv4_flash_engram_ep16" in (vllm_config.additional_config or {}):
-            from .engram_ep16 import ep16_options, prepare_rows
+        options = vllm_config.additional_config or {}
+        if "hyv4_flash_engram_ep8" in options or "hyv4_flash_engram_ep16" in options:
+            if options.get("hyv4_flash_engram_ep8", False) is not False:
+                from .engram_ep8 import ep8_options as shard_options, prepare_rows
 
-            self.engram_ep_slots = ep16_options(vllm_config)
+                ranks = 8
+            else:
+                from .engram_ep16 import ep16_options as shard_options, prepare_rows
+
+                ranks = 16
+            self.engram_ep_slots = shard_options(vllm_config)
             if self.engram_ep_slots:
                 from vllm.distributed import get_ep_group
 
                 ep = get_ep_group()
-                if ep.world_size != 16 or len(self.config.engram_layer_ids or ()) != 4:
-                    raise ValueError("Flash Engram requires four tables and an EP16 group")
-                ep_head = ep.rank_in_group
+                if ep.world_size != ranks or len(self.config.engram_layer_ids or ()) != 4:
+                    raise ValueError(f"Flash Engram requires four tables and an EP{ranks} group")
+                ep_head = ep.rank_in_group * (16 // ranks)
                 self._prepare_ep_rows = prepare_rows
         if self.config.engram_layer_ids:
             from .engram import FlashEngram, FlashNgramHashState

@@ -53,20 +53,30 @@ def ep16_options(config):
     return max(slots, max(sizes, default=0))
 
 
-def exchange_rows(hashes, tables, starts, slots, output, group, *, pcp_extent=None):
+def exchange_rows(
+    hashes, tables, starts, slots, output, group, *, pcp_extent=None, ep_size=HEADS
+):
     """Map [layer, token, head] global IDs to BF16 rows in original order."""
     n = hashes.shape[1]
     extent = slots if pcp_extent is None else pcp_extent
-    if (tuple(hashes.shape) != (LAYERS, n, HEADS) or n > extent or slots <= 0
-            or hashes.dtype != torch.int32 or len(tables) != LAYERS
-            or len(starts) != LAYERS or dist.get_world_size(group) != HEADS
-            or output.shape != (*hashes.shape, WIDTH)
-            or output.device != hashes.device or output.dtype != torch.bfloat16):
-        raise ValueError("Invalid EP16 Engram hash, group, slot or output geometry")
+    if (
+        tuple(hashes.shape) != (LAYERS, n, HEADS)
+        or n > extent
+        or slots <= 0
+        or hashes.dtype != torch.int32
+        or len(tables) != LAYERS
+        or len(starts) != LAYERS
+        or ep_size not in (8, HEADS)
+        or dist.get_world_size(group) != ep_size
+        or output.shape != (*hashes.shape, WIDTH)
+        or output.device != hashes.device
+        or output.dtype != torch.bfloat16
+    ):
+        raise ValueError("Invalid sharded Engram hash, group, slot or output geometry")
     for table in tables:
         if (table.device != hashes.device or table.dtype != torch.bfloat16
                 or table.ndim != 2 or table.shape[1] != WIDTH or not table.is_contiguous()):
-            raise ValueError("EP16 Engram requires local contiguous BF16 shards")
+            raise ValueError("Sharded Engram requires local contiguous BF16 shards")
     # MRV2 profiles PCP with the global token budget, e.g. 40960 instead of
     # 4608 rank-local rows. Use the same padded descriptor as MegaMoE for
     # the collective count, even if this rank has no rows in a tile. DP
@@ -81,6 +91,8 @@ def exchange_rows(hashes, tables, starts, slots, output, group, *, pcp_extent=No
 
 def _exchange_tile(hashes, tables, starts, slots, output, group):
     n = hashes.shape[1]
+    # EP8 splits the 16 heads into eight adjacent pairs. The inverse exchange
+    # restores both heads from each worker in order.
     # Only the leading axis is split. No variable splits, host reads of device
     # counts, or locally skipped collectives (even for zero tokens).
     send_ids = hashes.new_full((HEADS, LAYERS, slots), -1)
