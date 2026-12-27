@@ -96,6 +96,20 @@ class HYV4DFlyQuantizationConfig(CompressedTensorsConfig):
         config.packed_modules_mapping = source.packed_modules_mapping.copy()
         return config
 
+    def get_quant_method(self, layer, prefix):
+        if self.config.get("format") == "mixed-precision":
+            from .hy41_heads import DraftFP8
+            from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+
+            if isinstance(layer, LinearBase):
+                if prefix.endswith(
+                    (".gate_up_proj", ".down_proj", ".q_b_proj", ".o_proj", ".linear_gate")
+                ):
+                    return DraftFP8()
+                return UnquantizedLinearMethod()
+            return None
+        return super().get_quant_method(layer, prefix)
+
     def get_scheme_dict(self, layer: nn.Module, layer_name: str | None = None):
         if layer_name is not None and layer_name.startswith(self.model_prefix):
             local_name = layer_name.removeprefix(self.model_prefix)
@@ -124,10 +138,20 @@ class HYV4DFlyFusion(nn.Module):
             2 * d, d, bias=False, prefix=f"{prefix}.eh_proj", quant_config=quant_config
         )
         self.gate = nn.Parameter(torch.empty(d), requires_grad=False)
+        if config.mtp_fusion == "fuse012":
+            self.gate1 = nn.Parameter(torch.empty(d), requires_grad=False)
+            self.gate2 = nn.Parameter(torch.empty(d), requires_grad=False)
 
     def forward(
         self, anchors: torch.Tensor, target_hidden: torch.Tensor
     ) -> torch.Tensor:
+        if anchors.ndim == 3:
+            fused, _ = self.eh_proj(
+                torch.cat([self.enorm(anchors[:, 0]), self.hnorm(target_hidden)], -1)
+            )
+            for i, g in enumerate((self.gate, self.gate1, self.gate2)):
+                anchors[:, i].add_(g * fused)
+            return anchors
         fused, _ = self.eh_proj(
             torch.cat((self.enorm(anchors), self.hnorm(target_hidden)), -1)
         )
@@ -455,7 +479,9 @@ class HYV4DFlyModel(nn.Module):
                 )
             )
         self.quant_config = quant_config
-        self.query_width = spec.num_speculative_tokens + 1
+        self.query_width = spec.num_speculative_tokens + (
+            0 if getattr(config, "sample_from_anchor", False) else 1
+        )
         config.index_topk = round_up(
             config.target_index_topk
             + (config.context_local_window or 0)
@@ -507,8 +533,12 @@ class HYV4DFlyModel(nn.Module):
         self.mtp_fusion = HYV4DFlyFusion(
             config, f"{prefix}.mtp_fusion", quant_config=quant_config
         )
-        self.hidden_correction = HYV4DFlyHiddenCorrection(
-            config, f"{prefix}.hidden_correction", quant_config=quant_config
+        self.hidden_correction = (
+            HYV4DFlyHiddenCorrection(
+                config, f"{prefix}.hidden_correction", quant_config=quant_config
+            )
+            if config.enable_hidden_correction
+            else None
         )
         if dummy or self.declared_ffn_width is not None:
             self.materialize_ffn(self.declared_ffn_width or config.intermediate_size)
@@ -596,7 +626,9 @@ class HYV4DFlyForCausalLM(nn.Module):
                 ".kv_a_proj_with_mqa.": (".fused_qkv_a_proj.", 1),
             })
         self.has_own_embed_tokens = False
-        self.lm_head: ParallelLMHead | None = None
+        self.has_own_lm_head = getattr(self.config, "has_own_lm_head", False)
+        self._extra_weights = {}
+        self.lm_head: nn.Module | None = None
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         self.logits_processor.use_all_gather = True
 
@@ -702,6 +734,13 @@ class HYV4DFlyForCausalLM(nn.Module):
                 name = name.removeprefix(self.checkpoint_prefix)
                 if name.startswith(self._ignored_prefixes):
                     continue
+                if self.has_own_lm_head and name.startswith(("lm_head.", "logit_correction.")):
+                    if name in self._extra_weights:
+                        raise ValueError("duplicate " + name)
+                    self._extra_weights[name] = weight.to(
+                        self.model.norm.weight.device, copy=True
+                    )
+                    continue
                 if name.split(".", 1)[0].isdigit():
                     name = f"layers.{name}"
                 elif name.startswith("final_norm."):
@@ -778,6 +817,11 @@ class HYV4DFlyForCausalLM(nn.Module):
         loaded = AutoWeightsLoader(self).load_weights(
             checked_weights(), mapper=self._weight_mapper
         )
+        if self.has_own_lm_head:
+            from .hy41_heads import DraftOutput
+
+            self.draft_output = DraftOutput(self.config, self._extra_weights)
+            self.lm_head = self.draft_output
         self.has_own_embed_tokens = "embed_tokens.weight" in seen
         if not self.has_own_embed_tokens:
             self.model.embed_tokens = None

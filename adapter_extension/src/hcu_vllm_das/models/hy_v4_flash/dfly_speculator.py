@@ -130,13 +130,26 @@ class HYV4DFlyQueryModel(nn.Module):
     ) -> torch.Tensor:
         batch = active.shape[0]
         embeddings = self.model.embed_input_ids(input_ids)
-        embeddings[:: self.query_width] = self.model.model.mtp_fusion(
-            embeddings[:: self.query_width], target_hidden
-        )
+        if getattr(self.model, "has_own_lm_head", False):
+            self.model.model.mtp_fusion(
+                embeddings.view(batch, self.query_width, -1), target_hidden
+            )
+        else:
+            embeddings[:: self.query_width] = self.model.model.mtp_fusion(
+                embeddings[:: self.query_width], target_hidden
+            )
         hidden = self.model(
             input_ids=input_ids, positions=positions, inputs_embeds=embeddings
         ).view(batch, self.query_width, -1)
         previous = input_ids.view(batch, self.query_width)[:, 0].long()
+        if getattr(self.model, "has_own_lm_head", False):
+            for step in range(self.query_width):
+                logits = self.model.draft_output(
+                    hidden[:, step], self.model.embed_input_ids(previous), step
+                )
+                previous = self.sample_fn(step, logits, logits_ready=True)
+                self.draft_tokens[:batch, step] = torch.where(active, previous, -1)
+            return self.draft_tokens[:batch]
         for step in range(self.query_width - 1):
             corrected = self.model.apply_hidden_correction(
                 hidden[:, step + 1], previous
@@ -235,7 +248,12 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         config.cache_config = vllm_config.cache_config
         config.quant_config = None
         self._draft_vllm_config = config
-        self.num_query_per_req = self.num_speculative_steps + 1
+        from_anchor = getattr(self.draft_model_config.hf_config, "sample_from_anchor", False)
+        self.num_query_per_req = self.num_speculative_steps + (0 if from_anchor else 1)
+        if from_anchor and (spec.enable_adaptive_verification or self.num_speculative_steps != 5):
+            raise ValueError(
+                "Hy4.1 fuse012 requires five draft tokens without adaptive verification"
+            )
         self.max_model_len_gpu = torch.tensor(self.max_model_len, dtype=torch.int32, device=device)
         self.uses_mrope = self.draft_model_config.uses_mrope
         self.target_hidden_states = torch.zeros(
@@ -303,9 +321,11 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             else target_model
         )
         maybe_share_target_embed(draft, draft.model, language_model.model)
-        # v0.33 has the same sharing behavior inline in load_eagle_model.
-        # This draft explicitly owns no LM head and requests no head quantization.
-        head = get_target_lm_head(target_model, language_model)
+        head = (
+            draft.lm_head
+            if draft.has_own_lm_head
+            else get_target_lm_head(target_model, language_model)
+        )
         if head is not None:
             draft.lm_head = head
         if head is None or draft.model.embed_tokens is None:
@@ -571,10 +591,10 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
                 padded_batch,
             )
 
-    def _sample_step(self, step: int, hidden: torch.Tensor) -> torch.Tensor:
+    def _sample_step(self, step: int, hidden: torch.Tensor, logits_ready=False) -> torch.Tensor:
         """The draft tokens at query offset `step + 1` of every row."""
         if not self.enable_adaptive_verification and self.draft_logits is None:
-            return self.model.greedy_draft_tokens(hidden)
+            return hidden.argmax(-1) if logits_ready else self.model.greedy_draft_tokens(hidden)
         batch = hidden.shape[0]
         # Draws are keyed by the position before the predicted token.
         pos = self.anchors[:batch] + step
@@ -584,7 +604,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
                 self.seeds, self._step_cols[step], self.draft_logits,
             )
         return gumbel_sample(
-            self.model.compute_logits(hidden),
+            hidden if logits_ready else self.model.compute_logits(hidden),
             self.idx_mapping[:batch],
             self.temperature,
             self.seeds,

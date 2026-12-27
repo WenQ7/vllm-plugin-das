@@ -739,6 +739,8 @@ class HYV4FlashForCausalLM(HYV4ForCausalLMWithFactories):
                     layer = local.removeprefix("layers.").split(".", 1)[0]
                     declared = count > 0 and layer.isdigit() and 0 <= int(layer) < count
                     if prefix == "model.dfly_layers." and count > 0:
+                        if getattr(self.config, "dfly_has_own_lm_head", False):
+                            declared |= local.startswith(("lm_head.", "logit_correction."))
                         declared |= local.startswith(
                             (
                                 "mtp_fusion.",

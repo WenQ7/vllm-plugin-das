@@ -72,7 +72,27 @@ def _derive_dfly_config(
         raise ValueError("DFly requires dense FFNs and dfly_enable_ihc=false")
     if getattr(target_config, "dfly_attn_causal", True) is not True:
         raise ValueError("DFly requires causal MLA attention")
-    if config.mtp_fusion != "slot0" or config.enable_hidden_correction is not True:
+    if config.mtp_fusion == "fuse012" and target_model_type == "hy_v4_flash":
+        if not (
+            getattr(target_config, "dfly_enable_logit_correction", False)
+            and getattr(target_config, "dfly_sample_from_anchor", False)
+            and getattr(target_config, "dfly_has_own_lm_head", False)
+            and config.enable_hidden_correction is False
+            and getattr(target_config, "dfly_use_mtp_fuse012", False)
+            and target_config.dfly_logit_correction_rank == 128
+            and target_config.dfly_logit_correction_num_slots == 7
+            and config.hidden_size == 3072
+        ):
+            raise ValueError("Unexpected Hy4.1 DFly layout")
+        config.sample_from_anchor = True
+        config.has_own_lm_head = True
+        config.enable_logit_correction = True
+        config.logit_correction_rank = target_config.dfly_logit_correction_rank
+        config.logit_correction_num_slots = target_config.dfly_logit_correction_num_slots
+        config.logit_correction_intermediate_size = (
+            target_config.dfly_logit_correction_intermediate_size
+        )
+    elif config.mtp_fusion != "slot0" or config.enable_hidden_correction is not True:
         raise ValueError("DFly requires slot0 fusion and hidden correction")
     if type(config.mask_token_id) is not int or not (
         0 <= config.mask_token_id < config.vocab_size
@@ -90,7 +110,7 @@ def _derive_dfly_config(
         )
     ):
         raise ValueError("DFly needs positive target top-k and nonnegative window")
-    if (
+    if config.enable_hidden_correction and (
         type(config.hidden_correction_intermediate_size) is not int
         or config.hidden_correction_intermediate_size <= 0
     ):
