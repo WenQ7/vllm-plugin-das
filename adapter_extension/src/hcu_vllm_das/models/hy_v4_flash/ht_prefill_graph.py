@@ -71,9 +71,13 @@ def validate_config(config, *, require_splitting=False, breakable=False):
     connector_module = 'hcu_vllm_das.hy4_pcp_mooncake' if pcp else None
     topologies = ((1, 1, 1),) if pcp else ((2, 2, 2), (2, 4, 4))
     dimensions = (p.tensor_parallel_size, p.data_parallel_size, p.data_parallel_size_local)
+    standalone = (transfer is None and pcp and os.environ.get('HY41_STANDALONE_P') == '1'
+                  and os.environ.get('HCU_HY41_MIXED_CHANNEL') == '1')
+    producer = (transfer is not None and transfer.kv_connector == 'MooncakeConnector'
+                and transfer.kv_connector_module_path == connector_module
+                and transfer.kv_role == 'kv_producer')
     if (not requested(config) or any(os.environ.get(name) != '1' for name in _FLAGS)
-            or transfer is None or transfer.kv_connector != 'MooncakeConnector'
-            or transfer.kv_connector_module_path != connector_module or transfer.kv_role != 'kv_producer'
+            or not (standalone or producer)
             or any(type(value) is not int for value in dimensions)
             or dimensions not in topologies
             or type(p.data_parallel_rank) is not int or not 0 <= p.data_parallel_rank < p.data_parallel_size

@@ -19,9 +19,18 @@ def reviewed_planner_abi(name, digest):
     # recognizes its exact ABI; only requested(config) enables PCP execution.
     explicit_role = any(os.environ.get(flag) == "1" for flag in (
         "HCU_HY4_FLASH_EXPERIMENTAL_PCP", "HCU_HY4_FLASH_EXPERIMENTAL_EP_DFLY"))
-    return (explicit_role
-            and os.environ.get("HCU_VLLM_HY4_HISPARSE") != "1"
-            and name in _PLANNER_ABI and digest == _PLANNER_ABI[name])
+    return (
+        explicit_role
+        and os.environ.get("HCU_VLLM_HY4_HISPARSE") != "1"
+        and name in _PLANNER_ABI
+        and (
+            digest == _PLANNER_ABI[name]
+            or (
+                name == "vllm.v1.worker.utils"
+                and digest == "032ded49fc6cfc9f6263e7593f0d2266bf22998fe739f0a9eb7b3d013cebc1ef"
+            )
+        )
+    )
 
 
 def requested(config):
